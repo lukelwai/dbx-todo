@@ -107,7 +107,8 @@
     ui: {
       view: "list", search: "", status: "all", priority: "all", sort: "created", group: null,
       collapsed: {}, openTasks: {}, boardCollapsed: {}, boardOpen: {}, calYear: 0, calMonth: 0,
-      groupExpanded: {}, recordTagFilter: [], listPage: 1, recPage: 1, pageSize: 30
+      groupExpanded: {}, recordTagFilter: [], listPage: 1, recPage: 1, pageSize: 30,
+      theme: "light"   // light / dark，默认亮色
     }
   };
   var calByDay = {};   // 日历：dayKey -> { tasks:[...], records:[...] }（供「查看全部」弹框读取）
@@ -180,15 +181,23 @@
 
   /* ============ 渲染入口 ============ */
   function applyTheme() {
-    var t = "light";
-    try {
-      if (window.dbxPlugin && window.dbxPlugin.theme) {
-        var th = window.dbxPlugin.theme;
-        if (typeof th === "function") th = th();
-        t = (th === "dark") ? "dark" : "light";
-      }
-    } catch (e) { /* 忽略 */ }
+    var t = state.ui.theme === "dark" ? "dark" : "light";
     document.body.dataset.theme = t;
+    syncThemePicker();
+  }
+  function syncThemePicker() {
+    var picker = $("theme-picker"); if (!picker) return;
+    Array.prototype.forEach.call(picker.querySelectorAll("[data-theme-opt]"), function (b) {
+      b.classList.toggle("active", b.getAttribute("data-theme-opt") === state.ui.theme);
+    });
+  }
+  function setTheme(pref) {
+    if (pref !== "light" && pref !== "dark") return;
+    state.ui.theme = pref;
+    applyTheme();
+    if (Store && typeof Store.setPrefs === "function") {
+      Store.setPrefs({ theme: pref });
+    }
   }
   function render() {
     applyTheme();
@@ -1284,6 +1293,14 @@
       m.hidden = true;
     });
 
+    // 主题切换（顶栏应用名旁：亮色 / 暗色）
+    var picker = $("theme-picker");
+    if (picker) picker.addEventListener("click", function (ev) {
+      var b = ev.target.closest ? ev.target.closest("[data-theme-opt]") : null;
+      if (!b) return;
+      setTheme(b.getAttribute("data-theme-opt"));
+    });
+
     // 状态过滤 chips（事件委托）
     var chips = $("status-chips");
     if (chips) chips.addEventListener("click", function (ev) {
@@ -1451,8 +1468,20 @@
       var d = new Date();
       state.ui.calYear = d.getFullYear();
       state.ui.calMonth = d.getMonth();
-      render();
-      startStatusTimer();
+      // 主题偏好存于侧车 prefs.json（与连接/数据解耦）；无连接时回退默认亮色。
+      (Store.getPrefs ? Store.getPrefs() : Promise.resolve({})).then(function (prefs) {
+        var th = prefs && prefs.theme;
+        if (th === "light" || th === "dark") state.ui.theme = th;
+        else if (th === "auto") {
+          // 旧版「跟随宿主」已移除：迁移为默认亮色并写回偏好
+          state.ui.theme = "light";
+          if (Store && typeof Store.setPrefs === "function") Store.setPrefs({ theme: "light" });
+        }
+      }).catch(function () { /* 偏好读取失败，保持默认亮色 */ }).then(function () {
+        applyTheme();
+        render();
+        startStatusTimer();
+      });
     }).catch(function (e) { reportErr("初始化存储", e); render(); });
   }
 

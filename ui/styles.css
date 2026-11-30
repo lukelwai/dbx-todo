@@ -1,4 +1,4 @@
-/* 待办 Todo —— 前端样式（自带明暗主题，跟随宿主 dbxPlugin.theme） */
+/* 待办 Todo —— 前端样式（自带明暗主题：亮色/暗色，默认亮色，可在顶栏应用名旁切换） */
 :root {
   --bg: #f6f7f9;
   --panel: #ffffff;
@@ -110,6 +110,11 @@ body {
 }
 .menu-item:hover { background: var(--panel-2); }
 .menu-sep { border: 0; border-top: 1px solid var(--border); margin: 4px 2px; }
+/* 主题切换：顶栏应用名旁的紧凑分段控件 */
+.theme-picker { display: flex; gap: 2px; margin-left: 4px; padding: 2px; background: var(--panel-2); border-radius: 7px; }
+.theme-opt { border: 0; background: transparent; color: var(--text-3); border-radius: 5px; padding: 3px 7px; font-size: 11px; line-height: 1.4; cursor: pointer; white-space: nowrap; }
+.theme-opt:hover { color: var(--text); }
+.theme-opt.active { background: var(--panel); color: var(--text); box-shadow: var(--shadow); font-weight: 600; }
 
 /* ===== 按钮 ===== */
 button { font-family: inherit; }
