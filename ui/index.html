@@ -171,14 +171,20 @@
           </div>
 
           <div class="field-row">
-            <label class="field">
+            <div class="field">
               <span class="field-label">开始时间</span>
-              <input id="f-start" class="input" type="datetime-local" />
-            </label>
-            <label class="field">
+              <div class="datetime-row">
+                <input id="f-start" class="input" type="date" />
+                <input id="f-start-time" class="input" type="time" value="00:00" />
+              </div>
+            </div>
+            <div class="field">
               <span class="field-label">截止时间</span>
-              <input id="f-due" class="input" type="datetime-local" />
-            </label>
+              <div class="datetime-row">
+                <input id="f-due" class="input" type="date" />
+                <input id="f-due-time" class="input" type="time" value="00:00" />
+              </div>
+            </div>
           </div>
 
           <div class="field">

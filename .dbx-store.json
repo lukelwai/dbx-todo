@@ -7,5 +7,5 @@
   "source": "https://github.com/lukelwai/dbx-todo",
   "homepage": "https://github.com/lukelwai/dbx-todo",
   "license": "Apache-2.0",
-  "releaseNotes": "新增主题功能，在左上角应用名称旁边，支持亮色、暗色切换。"
+  "releaseNotes": "1.修复顶部搜索功能，根据模式搜索内容。2.分组支持修改的时候调整所属顶部分组。3.优化任务开始结束时间，日期和时间分开填写"
 }

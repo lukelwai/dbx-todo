@@ -265,7 +265,7 @@
       h("span", { class: "group-count" }, String(groupTotalCount(g.id))),
       h("span", { class: "group-actions" }, [
         h("button", { type: "button", title: "新建子分组", dataset: { act: "add", gid: g.id }, onClick: function (ev) { ev.stopPropagation(); addGroup(g.id); } }, "＋"),
-        h("button", { type: "button", title: "重命名", dataset: { act: "rename", gid: g.id }, onClick: function (ev) { ev.stopPropagation(); startRename(g.id); } }, "✎"),
+        h("button", { type: "button", title: "编辑分组（名称 / 上级分组）", dataset: { act: "rename", gid: g.id }, onClick: function (ev) { ev.stopPropagation(); editGroup(g.id); } }, "✎"),
         h("button", { type: "button", title: "删除", dataset: { act: "del", gid: g.id }, onClick: function (ev) { ev.stopPropagation(); deleteGroup(g.id); } }, "🗑")
       ])
     ]);
@@ -518,6 +518,7 @@
     var startDow = first.getDay();
     var gridStart = new Date(y, m, 1 - startDow);
     var todayKey = dayKeyOf(nowISO());
+    var calQ = (state.ui.search || "").trim().toLowerCase();
 
     var grid = $("cal-grid");
     grid.innerHTML = "";
@@ -536,6 +537,7 @@
       var recFilter = state.ui.recordTagFilter;
       var dayRecs = state.records.filter(function (r) {
         if (dayKeyOf(r.date) !== key) return false;
+        if (calQ && ((r.title || "") + " " + (r.content || "")).toLowerCase().indexOf(calQ) < 0) return false;
         if (recFilter.length > 0) {
           var ids = r.tagIds || [];
           return recFilter.some(function (f) { return ids.indexOf(f) >= 0; });   // 与记录视图一致的 OR 语义
@@ -778,6 +780,7 @@
     var root = $("records-content"); if (!root) return;
     root.innerHTML = "";
     var filter = state.ui.recordTagFilter;
+    var q = (state.ui.search || "").trim().toLowerCase();
     var list = state.records;
     if (filter.length > 0) {
       list = list.filter(function (r) {
@@ -785,8 +788,14 @@
         return filter.some(function (f) { return ids.indexOf(f) >= 0; });
       });
     }
+    if (q) {
+      list = list.filter(function (r) {
+        return ((r.title || "") + " " + (r.content || "")).toLowerCase().indexOf(q) >= 0;
+      });
+    }
     if (list.length === 0) {
-      root.appendChild(emptyState("📝", "还没有任何记录", filter.length > 0 ? "当前标签下没有记录，换个标签或清除筛选试试。" : "点击上方「新建记录」记下一条碎片内容（标题 + 内容 + 日期）。", false));
+      var hint = q ? "没有匹配的记录，换个关键词试试。" : (filter.length > 0 ? "当前标签下没有记录，换个标签或清除筛选试试。" : "点击上方「新建记录」记下一条碎片内容（标题 + 内容 + 日期）。");
+      root.appendChild(emptyState("📝", "还没有任何记录", hint, false));
       return;
     }
     var sorted = list.slice().sort(function (a, b) {
@@ -937,10 +946,17 @@
     setVal("f-desc", t ? t.description : "");
     setVal("f-priority", t ? (t.priority || "medium") : "medium");
     fillGroupSelect(t ? t.groupId : (state.ui.group || (state.groups[0] && state.groups[0].id) || ""));
-    setVal("f-start", t && t.startAt ? toLocalInput(t.startAt) : "");
-    setVal("f-due", t && t.dueAt ? toLocalInput(t.dueAt) : "");
+    var stLocal = t && t.startAt ? toLocalInput(t.startAt) : "";
+    var duLocal = t && t.dueAt ? toLocalInput(t.dueAt) : "";
+    setVal("f-start", stLocal ? stLocal.slice(0, 10) : "");
+    setVal("f-start-time", stLocal ? stLocal.slice(11) : "00:00");
+    setVal("f-due", duLocal ? duLocal.slice(0, 10) : "");
+    setVal("f-due-time", duLocal ? duLocal.slice(11) : "00:00");
     setVal("f-donenote", t ? (t.doneNote || "") : "");
-    if (prefill && prefill.due) setVal("f-due", toLocalInput(prefill.due));
+    if (prefill && prefill.due) {
+      var pdLocal = toLocalInput(prefill.due);
+      if (pdLocal) { setVal("f-due", pdLocal.slice(0, 10)); setVal("f-due-time", pdLocal.slice(11)); }
+    }
     if (prefill && prefill.group) setVal("f-group", prefill.group);
     var del = $("btn-delete-task"); if (del) del.hidden = !t;
     var m = $("task-modal"); if (m) m.hidden = false;
@@ -997,7 +1013,9 @@
       return { id: s.id || uid("s"), title: s.title.trim(), done: !!s.done, doneAt: s.doneAt || null, isMilestone: !!s.isMilestone, order: i };
     });
     var groupId = val("f-group") || (state.groups[0] && state.groups[0].id) || "";
-    var startV = val("f-start"), dueV = val("f-due");
+    var startD = val("f-start"), dueD = val("f-due");
+    var startV = startD ? (startD + "T" + (val("f-start-time") || "00:00")) : "";
+    var dueV = dueD ? (dueD + "T" + (val("f-due-time") || "00:00")) : "";
     var now = nowISO();
     if (!groupId) { toast("请先创建一个分组"); return; }
 
@@ -1095,15 +1113,62 @@
     });
   }
 
-  function startRename(gid) {
-    var g = findGroup(gid); if (!g) return;
-    promptDialog("重命名分组", "请输入新的分组名称：", g.name, "保存", function (name) {
-      name = (name || "").trim();
-      if (!name) return;
-      g.name = name;
-      saveAll();
-      render();
+  // 按树序列出可作上级的分组（排除自身与所有后代，避免形成环）
+  function collectGroupOptions(parentId, depth, excluded, out) {
+    childGroups(parentId).forEach(function (g) {
+      if (excluded[g.id]) return;
+      var prefix = "";
+      for (var i = 0; i < depth; i++) prefix += "　";
+      out.push({ id: g.id, label: prefix + g.name });
+      collectGroupOptions(g.id, depth + 1, excluded, out);
     });
+  }
+
+  function editGroup(gid) {
+    var g = findGroup(gid); if (!g) return;
+    var nameInput = h("input", { class: "input", type: "text", value: g.name || "" });
+    var sel = h("select", { class: "input" });
+    sel.appendChild(h("option", { value: "" }, "（顶层分组）"));
+    var opts = [];
+    collectGroupOptions("", 0, descendantGroupIds(gid), opts);
+    opts.forEach(function (o) { sel.appendChild(h("option", { value: o.id }, o.label)); });
+    sel.value = g.parentId || "";
+
+    var box = overlayBox([
+      h("div", { class: "modal-card", style: "width:min(420px,92vw)" }, [
+        h("div", { class: "modal-head" }, [h("h2", null, "编辑分组")]),
+        h("div", { class: "modal-body" }, [
+          h("label", { class: "field" }, [h("span", { class: "field-label" }, "分组名称"), nameInput]),
+          h("label", { class: "field" }, [h("span", { class: "field-label" }, "上级分组"), sel]),
+          h("div", { class: "modal-foot" }, [
+            h("span", { class: "foot-spacer" }),
+            h("button", { class: "ghost", type: "button", onClick: function () { removeBox(box); } }, "取消"),
+            h("button", { class: "primary", type: "button", onClick: function () {
+              var name = (nameInput.value || "").trim();
+              if (!name) { toast("请输入分组名称"); return; }
+              var newParent = sel.value || "";
+              var oldParent = g.parentId || "";
+              g.name = name;
+              if (newParent !== oldParent) {
+                var order = childGroups(newParent).length;   // 此时 g 仍属旧父级，order 即新父级下的末位
+                g.parentId = newParent;
+                g.order = order;
+                var pid = newParent;                         // 展开新父级及其所有祖先，避免移动后「看不见」
+                while (pid) {
+                  state.ui.groupExpanded[pid] = true;
+                  var pg = findGroup(pid);
+                  pid = pg ? (pg.parentId || "") : "";
+                }
+              }
+              removeBox(box);
+              saveAll();
+              render();
+            } }, "保存")
+          ])
+        ])
+      ])
+    ]);
+    setTimeout(function () { nameInput.focus(); nameInput.select(); }, 30);
   }
 
   function deleteGroup(gid) {
@@ -1258,7 +1323,16 @@
     click("btn-view-board", function () { switchView("board"); });
     click("btn-view-record", function () { switchView("record"); });
     click("btn-add-record", function () { openRecordModal(null); });
-    on("search-input", "input", function (e) { state.ui.search = e.target.value; state.ui.listPage = 1; if (state.ui.view === "list") renderList(); });
+    on("search-input", "input", function (e) {
+      state.ui.search = e.target.value;
+      state.ui.listPage = 1;
+      state.ui.recPage = 1;
+      var v = state.ui.view;
+      if (v === "list") renderList();
+      else if (v === "board") renderBoard();
+      else if (v === "record") renderRecords();
+      else if (v === "calendar") renderCalendar();
+    });
     click("btn-add-task", function () { openTaskModal(null); });
     click("btn-add-group", function () { addGroup(); });
     click("btn-add-group-mini", function () { addGroup(); });
@@ -1418,6 +1492,8 @@
       if (view) view.hidden = !on;
       if (btn) { btn.classList.toggle("active", on); btn.setAttribute("aria-selected", String(on)); }
     });
+    var ph = $("search-input");
+    if (ph) ph.placeholder = v === "record" ? "搜索记录标题 / 内容…" : (v === "calendar" ? "搜索任务与记录…" : "搜索任务标题 / 描述…");
     // 日历同时含任务（按分组筛选）与记录（按标签筛选），故两栏都显示；记录视图无分组概念只显标签栏。
     var isRecord = v === "record";
     var isCalendar = v === "calendar";
