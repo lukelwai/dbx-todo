@@ -437,8 +437,7 @@ button { font-family: inherit; }
 }
 
 /* ===== 记录视图 ===== */
-.rec-toolbar { display: flex; align-items: center; padding: 14px 16px 6px; }
-.records-content { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 16px 20px; }
+.records-content { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 20px; }
 .rec-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
 
 /* 任务卡片分组标签：紧跟标题同行显示（扁平分页模式下传入 groupName） */

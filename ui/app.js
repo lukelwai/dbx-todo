@@ -1703,7 +1703,6 @@
     click("btn-view-calendar", function () { switchView("calendar"); });
     click("btn-view-board", function () { switchView("board"); });
     click("btn-view-record", function () { switchView("record"); });
-    click("btn-add-record", function () { openRecordModal(null); });
     on("search-input", "input", function (e) {
       state.ui.search = e.target.value;
       state.ui.listPage = 1;
@@ -1714,7 +1713,10 @@
       else if (v === "record") renderRecords();
       else if (v === "calendar") renderCalendar();
     });
-    click("btn-add-task", function () { openTaskModal(null); });
+    click("btn-add-task", function () {
+      if (state.ui.view === "record") openRecordModal(null);
+      else openTaskModal(null);
+    });
     click("btn-add-group", function () { addGroup(); });
     click("btn-add-group-mini", function () { addGroup(); });
     click("btn-add-tag-mini", function () {
@@ -1880,6 +1882,12 @@
     });
     var ph = $("search-input");
     if (ph) ph.placeholder = v === "record" ? "搜索记录标题 / 内容…" : (v === "calendar" ? "搜索任务与记录…" : "搜索任务标题 / 描述…");
+    // 右上角主按钮随视图切换语义：记录模式=新建记录，其他模式=新建任务
+    var addBtn = $("btn-add-task");
+    if (addBtn) {
+      addBtn.textContent = v === "record" ? "+ 新建记录" : "+ 新建任务";
+      addBtn.title = v === "record" ? "新建一条记录" : "新建一个任务";
+    }
     // 日历同时含任务（按分组筛选）与记录（按标签筛选），故两栏都显示；记录视图无分组概念只显标签栏。
     var isRecord = v === "record";
     var isCalendar = v === "calendar";
