@@ -39,7 +39,7 @@ import (
 // pluginVersion 只是兜底；运行时以包内 manifest.json 的版本为准（见 resolveMetadata）。
 const (
 	pluginID      = "com.lwai.todo"
-	pluginVersion = "0.1.33"
+	pluginVersion = "1.0.0"
 )
 
 type plugin struct {
