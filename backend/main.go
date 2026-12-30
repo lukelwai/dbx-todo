@@ -11,6 +11,7 @@
 //	todos/save             —— 原子写文档（带 rev 并发防护）
 //	todos/export           —— 把文档字节交给前端（供宿主「另存为」），不自己写盘
 //	todos/import           —— 校验并整体替换文档（导入此前导出的文件）
+//	todos/occurrences      —— 统一触发判断：返回区间内各周期任务的命中日期
 //	ui/getPrefs            —— 界面偏好（面板宽度等，存插件数据目录）
 //	ui/setPrefs            —— 写界面偏好
 package main
@@ -38,7 +39,7 @@ import (
 // pluginVersion 只是兜底；运行时以包内 manifest.json 的版本为准（见 resolveMetadata）。
 const (
 	pluginID      = "com.lwai.todo"
-	pluginVersion = "0.1.25"
+	pluginVersion = "0.1.32"
 )
 
 type plugin struct {
@@ -192,6 +193,43 @@ func (plugin *plugin) Handle(
 			return nil, badParams("missing data")
 		}
 		return todosSave(p.Rev, p.Data)
+
+	case "todos/occurrences":
+		// 统一触发判断：返回 [from, to] 内各周期任务的命中日期（YYYY-MM-DD）。
+		var p struct {
+			TaskID string `json:"taskId"`
+			From   string `json:"from"`
+			To     string `json:"to"`
+		}
+		if e := json.Unmarshal(params, &p); e != nil {
+			return nil, badParams("invalid params: %v", e)
+		}
+		from, err := parseStrictDate(p.From)
+		if err != nil {
+			return nil, badParams("from 无效：%v", err)
+		}
+		to, err := parseStrictDate(p.To)
+		if err != nil {
+			return nil, badParams("to 无效：%v", err)
+		}
+		if to.Before(from) {
+			return nil, badParams("to 不能早于 from")
+		}
+		d, _, err := loadDoc()
+		if err != nil {
+			return nil, failed(-32002, fmt.Errorf("读取待办数据失败：%w", err))
+		}
+		res := map[string][]string{}
+		for _, t := range d.Tasks {
+			if normalizeTaskType(t.TaskType) != TaskTypePeriodic {
+				continue
+			}
+			if p.TaskID != "" && t.ID != p.TaskID {
+				continue
+			}
+			res[t.ID] = periodicOccurrences(t, from, to)
+		}
+		return map[string]any{"ok": true, "from": p.From, "to": p.To, "occurrences": res}, nil
 
 	case "todos/export":
 		return todosExport()
@@ -460,6 +498,22 @@ type TodoTask struct {
 	CreatedAt   string    `json:"createdAt"`
 	UpdatedAt   string    `json:"updatedAt"`
 	Subtasks    []TodoSub `json:"subtasks"`
+
+	// 任务类型与周期配置（0.1.26 起）：taskType 为空的旧任务按 schedule 处理。
+	TaskType    string `json:"taskType"`              // schedule（默认，定时）| periodic（周期）
+	Repeat      string `json:"repeat,omitempty"`      // daily | weekly | monthly | yearly（仅 periodic）
+	RepeatTime  string `json:"repeatTime,omitempty"`  // HH:MM（仅 periodic）
+	Weekdays    []int  `json:"weekdays,omitempty"`    // 0=周日..6=周六（weekly）
+	MonthDay    int    `json:"monthDay,omitempty"`    // 1..31（monthly）
+	YearMonth   int    `json:"yearMonth,omitempty"`   // 1..12（yearly）
+	YearDay     int    `json:"yearDay,omitempty"`     // 1..31（yearly，允许 2/29）
+	EffectStart string `json:"effectStart,omitempty"` // YYYY-MM-DD，可选，闭区间
+	EffectEnd   string `json:"effectEnd,omitempty"`   // YYYY-MM-DD，可选，闭区间
+	Enabled     bool   `json:"enabled"`               // 周期任务启用状态，旧数据默认 true
+
+	// 周期任务按周期独立打卡的历史（0.1.28 起）：date -> doneAt/doneNote。
+	// 周期任务不使用单次 done/doneAt/doneNote 作为完成状态；旧数据在加载/保存时迁移为一条 completion。
+	Completions []TodoCompletion `json:"completions,omitempty"`
 }
 
 // TodoTag 是「记录」模式下的标签，用于给记录打多标签分类（记录本身不带分组）。
@@ -619,6 +673,22 @@ func migrateDB(db *sql.DB) error {
 	// 旧库分组是单层：幂等加 parent_id 列（多层级文件夹），列已存在时忽略。
 	if _, err := db.Exec(`ALTER TABLE groups ADD COLUMN parent_id TEXT`); err != nil {
 	}
+	// 旧库任务只有定时（start_at/due_at）语义：幂等加任务类型与周期列，列已存在时忽略。
+	for _, s := range []string{
+		`ALTER TABLE tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'schedule'`,
+		`ALTER TABLE tasks ADD COLUMN repeat TEXT`,
+		`ALTER TABLE tasks ADD COLUMN repeat_time TEXT`,
+		`ALTER TABLE tasks ADD COLUMN weekdays TEXT`,
+		`ALTER TABLE tasks ADD COLUMN month_day INTEGER`,
+		`ALTER TABLE tasks ADD COLUMN year_month INTEGER`,
+		`ALTER TABLE tasks ADD COLUMN year_day INTEGER`,
+		`ALTER TABLE tasks ADD COLUMN effect_start TEXT`,
+		`ALTER TABLE tasks ADD COLUMN effect_end TEXT`,
+		`ALTER TABLE tasks ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE tasks ADD COLUMN completions TEXT`, // 0.1.28：周期任务按周期完成记录（JSON）
+	} {
+		_, _ = db.Exec(s)
+	}
 	_, _ = db.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES('rev','0'),('version','1')`)
 	return nil
 }
@@ -657,6 +727,17 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func completionsJSON(cs []TodoCompletion) any {
+	if len(cs) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(cs)
+	if err != nil {
+		return nil
+	}
+	return string(b)
 }
 
 func emptyDoc() TodoDoc {
@@ -745,7 +826,9 @@ func loadDoc() (TodoDoc, bool, error) {
 	}
 	sRows.Close()
 
-	tRows, err := db.Query(`SELECT id, group_id, title, description, priority, start_at, due_at, done, done_at, done_note, created_at, updated_at FROM tasks ORDER BY updated_at, id`)
+	tRows, err := db.Query(`SELECT id, group_id, title, description, priority, start_at, due_at, done, done_at, done_note, created_at, updated_at,
+		task_type, repeat, repeat_time, weekdays, month_day, year_month, year_day, effect_start, effect_end, enabled, completions
+		FROM tasks ORDER BY updated_at, id`)
 	if err != nil {
 		return emptyDoc(), created, err
 	}
@@ -753,8 +836,11 @@ func loadDoc() (TodoDoc, bool, error) {
 		var t TodoTask
 		var gid, desc, prio sql.NullString
 		var sa, da, dat, dn, ca, ua sql.NullString
+		var tt, rep, rt, wdRaw, es, ee, compRaw sql.NullString
+		var md, ym, yd, en sql.NullInt64
 		var done int
-		if err := tRows.Scan(&t.ID, &gid, &t.Title, &desc, &prio, &sa, &da, &done, &dat, &dn, &ca, &ua); err != nil {
+		if err := tRows.Scan(&t.ID, &gid, &t.Title, &desc, &prio, &sa, &da, &done, &dat, &dn, &ca, &ua,
+			&tt, &rep, &rt, &wdRaw, &md, &ym, &yd, &es, &ee, &en, &compRaw); err != nil {
 			tRows.Close()
 			return emptyDoc(), created, err
 		}
@@ -768,6 +854,30 @@ func loadDoc() (TodoDoc, bool, error) {
 		t.DoneNote = nullStrToPtr(dn)
 		t.CreatedAt = ca.String
 		t.UpdatedAt = ua.String
+		t.TaskType = normalizeTaskType(tt.String)
+		t.Enabled = !en.Valid || en.Int64 != 0 // 旧数据无该列/NULL 视为启用
+		if t.TaskType == TaskTypePeriodic {
+			t.Repeat = rep.String
+			t.RepeatTime = rt.String
+			if wdRaw.Valid && wdRaw.String != "" {
+				_ = json.Unmarshal([]byte(wdRaw.String), &t.Weekdays)
+			}
+			if md.Valid {
+				t.MonthDay = int(md.Int64)
+			}
+			if ym.Valid {
+				t.YearMonth = int(ym.Int64)
+			}
+			if yd.Valid {
+				t.YearDay = int(yd.Int64)
+			}
+			t.EffectStart = es.String
+			t.EffectEnd = ee.String
+			if compRaw.Valid && compRaw.String != "" {
+				_ = json.Unmarshal([]byte(compRaw.String), &t.Completions)
+			}
+			migratePeriodicCompletion(&t, time.Now())
+		}
 		t.Subtasks = subByTask[t.ID]
 		if t.Subtasks == nil {
 			t.Subtasks = []TodoSub{}
@@ -898,17 +1008,27 @@ func saveDocToDB(d TodoDoc) (int, error) {
 		validTag[tg.ID] = true
 	}
 
-	tStmt, err := tx.Prepare(`INSERT INTO tasks(id, group_id, title, description, priority, start_at, due_at, done, done_at, done_note, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	tStmt, err := tx.Prepare(`INSERT INTO tasks(id, group_id, title, description, priority, start_at, due_at, done, done_at, done_note, created_at, updated_at,
+		task_type, repeat, repeat_time, weekdays, month_day, year_month, year_day, effect_start, effect_end, enabled, completions)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return 0, err
 	}
 	defer tStmt.Close()
 	for _, t := range d.Tasks {
+		tt := normalizeTaskType(t.TaskType)
+		enabled := t.Enabled
+		if tt == TaskTypeSchedule {
+			enabled = true // 定时任务恒为启用，避免旧数据 enabled=false 语义歧义
+		}
 		if _, err := tStmt.Exec(
 			t.ID, nullStr(t.GroupID), t.Title, nullStr(t.Description), nullStr(t.Priority),
 			ns(t.StartAt), ns(t.DueAt), boolInt(t.Done), ns(t.DoneAt), ns(t.DoneNote),
 			nullStr(t.CreatedAt), nullStr(t.UpdatedAt),
+			tt, nullStr(t.Repeat), nullStr(t.RepeatTime), weekdaysJSON(t.Weekdays),
+			nullInt(t.MonthDay), nullInt(t.YearMonth), nullInt(t.YearDay),
+			nullStr(t.EffectStart), nullStr(t.EffectEnd), boolInt(enabled), completionsJSON(t.Completions),
 		); err != nil {
 			tx.Rollback()
 			return 0, err
@@ -1070,17 +1190,32 @@ func todosSave(incomingRevRaw json.RawMessage, dataRaw json.RawMessage) (any, *d
 	if incoming.Tags == nil {
 		incoming.Tags = []TodoTag{}
 	}
+	// 任务类型在创建时确定，编辑时不可更改（防止绕过 UI 直接调用 todos/save）
+	existing, _, err := loadDoc()
+	if err != nil {
+		return nil, failed(-32002, fmt.Errorf("读取待办数据失败：%w", err))
+	}
+	oldTypes := make(map[string]string, len(existing.Tasks))
+	for _, t := range existing.Tasks {
+		oldTypes[t.ID] = normalizeTaskType(t.TaskType)
+	}
 	// 基本校验：任务归属已知分组（缺失分组时归到第一个）。
 	groupIDs := map[string]bool{}
 	for _, g := range incoming.Groups {
 		groupIDs[g.ID] = true
 	}
 	for i := range incoming.Tasks {
+		if oldType, ok := oldTypes[incoming.Tasks[i].ID]; ok && oldType != normalizeTaskType(incoming.Tasks[i].TaskType) {
+			return nil, badParams("任务「%s」创建后不可更改任务类型", incoming.Tasks[i].Title)
+		}
 		if !groupIDs[incoming.Tasks[i].GroupID] && len(incoming.Groups) > 0 {
 			incoming.Tasks[i].GroupID = incoming.Groups[0].ID
 		}
 		if incoming.Tasks[i].Subtasks == nil {
 			incoming.Tasks[i].Subtasks = []TodoSub{}
+		}
+		if err := normalizeTodoTask(&incoming.Tasks[i]); err != nil {
+			return nil, badParams("任务「%s」参数无效：%v", incoming.Tasks[i].Title, err)
 		}
 	}
 	incoming.Version = 1
@@ -1134,6 +1269,9 @@ func todosImport(dataBase64 string) (any, *dbxpluginsdk.PluginError) {
 	for i := range d.Tasks {
 		if d.Tasks[i].Subtasks == nil {
 			d.Tasks[i].Subtasks = []TodoSub{}
+		}
+		if err := normalizeTodoTask(&d.Tasks[i]); err != nil {
+			return nil, badParams("任务「%s」参数无效：%v", d.Tasks[i].Title, err)
 		}
 	}
 	for i := range d.Records {

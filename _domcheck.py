@@ -10,6 +10,8 @@
   3) index.html 里被注释掉的 id 会被单独列出（最容易被漏掉的一类）。
   4) 同名函数声明会被后声明的覆盖，先声明的那个静默失效 —— 必须静态兜住。
   5) 关键元素清单（CRITICAL）必须都在 index.html 真实存在。
+  6) querySelector(All) 字符串里的 #id 必须真实存在（0.1.29 事故：JS 读 #f-weekdays，
+     HTML 实际是 #f-weekly-field，导致每周星期几永远读不到、周期任务无法保存）。
 """
 import re, io, os, sys
 
@@ -62,10 +64,25 @@ CRITICAL = [
     "group-tree", "main-list", "list-content", "main-calendar", "main-board", "cal-grid",
     "store-status", "store-text", "task-modal", "task-form", "f-title", "f-group",
     "f-priority", "f-start", "f-due", "btn-add-sub", "f-subtasks", "btn-save-task",
-    "toast", "file-input",
+    "completion-history-wrap", "toast", "file-input",
 ]
 missing = [c for c in CRITICAL if c not in live_ids]
 if missing:
     print("!! index.html 缺关键元素: %s" % ", ".join(missing))
     sys.exit(1)
 print("OK：关键元素齐备。")
+
+# ⑥ querySelector(All) 里的静态 #id 必须在 HTML 中存在（静默读不到比抛异常更隐蔽）
+sel_bad = []
+for m in re.finditer(r'querySelector(?:All)?\(\s*"([^"]+)"\s*\)', js_code):
+    sel = m.group(1)
+    for idm in re.finditer(r'#([A-Za-z][\w-]*)', sel):
+        rid = idm.group(1)
+        if rid not in live_ids:
+            sel_bad.append((rid, sel, js_code[:m.start()].count("\n") + 1))
+if sel_bad:
+    print("!! querySelector 引用了不存在的 id:")
+    for rid, sel, ln in sel_bad:
+        print("   - #%-16s in %s  (app.js 行 %d)" % (rid, sel, ln))
+    sys.exit(1)
+print("OK：querySelector 中的 #id 均存在。")

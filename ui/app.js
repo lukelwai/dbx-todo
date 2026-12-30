@@ -162,13 +162,176 @@
   var PRIORITY_LABEL = { high: "高", medium: "中", low: "低" };
   var PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
 
+  /* ============ 任务类型与周期规则（与后端 backend/task_schedule.go 保持一致） ============ */
+  var REPEAT_LABEL = { daily: "每日", weekly: "每周", monthly: "每月", yearly: "每年" };
+  var WEEKDAY_LABEL = ["日", "一", "二", "三", "四", "五", "六"];
+
+  function taskTypeOf(t) { return t && t.taskType === "periodic" ? "periodic" : "schedule"; }
+  function parseStrictDate(s) {
+    if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    var p = s.split("-"), y = +p[0], m = +p[1], d = +p[2];
+    var dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+    return dt;
+  }
+  // 统一把 Date / 时间戳 / 日期时间字符串归一为本地 Date，避免调用点传数字导致 getFullYear 报错
+  function asDate(v) {
+    if (v && typeof v.getTime === "function") {
+      var dc = new Date(v.getTime());
+      return isNaN(dc.getTime()) ? null : dc;
+    }
+    if (typeof v === "number") { var dn = new Date(v); return isNaN(dn.getTime()) ? null : dn; }
+    if (typeof v === "string") {
+      var ds = parseStrictDate(v);
+      if (ds) return ds;
+      var dt = new Date(v.indexOf("T") >= 0 ? v : v.replace(/-/g, "/"));
+      return isNaN(dt.getTime()) ? null : dt;
+    }
+    return null;
+  }
+  function parseRepeatTime(s) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(s || "") ? s : null; }
+  function daysInMonth(y, m) { return new Date(y, m, 0).getDate(); } // m 为 1..12
+  function clampMonthDay(y, m, want) { return Math.max(1, Math.min(want || 1, daysInMonth(y, m))); }
+  function isLegalYearDay(m, d) { return m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(2000, m); }
+  function localDateStr(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+
+  function periodicOccursOn(t, date) {
+    if (taskTypeOf(t) !== "periodic" || t.enabled === false) return false;
+    var dt = asDate(date);
+    if (!dt) return false;
+    var s = localDateStr(dt);
+    if (t.effectStart && s < t.effectStart) return false;
+    if (t.effectEnd && s > t.effectEnd) return false;
+    var y = dt.getFullYear(), m = dt.getMonth() + 1, d = dt.getDate();
+    if (t.repeat === "daily") return true;
+    if (t.repeat === "weekly") {
+      var wd = t.weekdays || [];
+      for (var i = 0; i < wd.length; i++) if (wd[i] === dt.getDay()) return true;
+      return false;
+    }
+    if (t.repeat === "monthly") return t.monthDay >= 1 && d === clampMonthDay(y, m, t.monthDay);
+    if (t.repeat === "yearly") return t.yearMonth === m && t.yearDay >= 1 && d === clampMonthDay(y, m, t.yearDay);
+    return false;
+  }
+  function periodicSummary(t) {
+    if (taskTypeOf(t) !== "periodic") return "";
+    var time = t.repeatTime || "00:00";
+    var desc = "";
+    if (t.repeat === "daily") desc = "每日 " + time;
+    else if (t.repeat === "weekly") {
+      var wds = (t.weekdays || []).slice().sort(function (a, b) { return a - b; }).map(function (w) { return WEEKDAY_LABEL[w]; }).join("、");
+      desc = "每周" + wds + " " + time;
+    } else if (t.repeat === "monthly") desc = "每月 " + t.monthDay + " 日 " + time + (t.monthDay > 28 ? "（短月落月末）" : "");
+    else if (t.repeat === "yearly") desc = "每年 " + t.yearMonth + " 月 " + t.yearDay + " 日 " + time + (t.yearMonth === 2 && t.yearDay === 29 ? "（平年落 2/28）" : "");
+    else desc = "周期任务 " + time;
+    return desc;
+  }
+  function validatePeriodicTask(t) {
+    if (!REPEAT_LABEL[t.repeat]) return "请选择重复频率";
+    if (!parseRepeatTime(t.repeatTime)) return "执行时间须为 HH:MM（00:00 ~ 23:59）";
+    if (t.repeat === "weekly") {
+      if (!Array.isArray(t.weekdays) || t.weekdays.length === 0) return "每周重复至少选择一个星期几";
+      for (var i = 0; i < t.weekdays.length; i++) if (t.weekdays[i] < 0 || t.weekdays[i] > 6) return "星期取值须为 0 ~ 6";
+    } else if (t.repeat === "monthly") {
+      if (!(t.monthDay >= 1 && t.monthDay <= 31)) return "每月几号须为 1 ~ 31";
+    } else if (t.repeat === "yearly") {
+      if (!(t.yearMonth >= 1 && t.yearMonth <= 12)) return "每年月份须为 1 ~ 12";
+      if (!isLegalYearDay(t.yearMonth, t.yearDay)) return "非法的每年月日：" + t.yearMonth + " 月 " + t.yearDay + " 日";
+    }
+    if (t.effectStart && !parseStrictDate(t.effectStart)) return "生效开始日期无效：" + t.effectStart;
+    if (t.effectEnd && !parseStrictDate(t.effectEnd)) return "生效结束日期无效：" + t.effectEnd;
+    if (t.effectStart && t.effectEnd && t.effectStart > t.effectEnd) return "生效开始日期不能晚于结束日期";
+    return null;
+  }
+  function taskTriggerAt(t, now) {
+    var nd = asDate(now);
+    if (!nd) return false;
+    if (taskTypeOf(t) === "schedule") {
+      var st = t.startAt ? new Date(t.startAt) : null;
+      var du = t.dueAt ? new Date(t.dueAt) : null;
+      if (st && !isNaN(st.getTime()) && nd.getTime() < st.getTime()) return false;
+      if (du && !isNaN(du.getTime()) && nd.getTime() > du.getTime()) return false;
+      return true;
+    }
+    if (!periodicOccursOn(t, nd)) return false;
+    var rt = parseRepeatTime(t.repeatTime);
+    if (!rt) return false;
+    var p = rt.split(":");
+    var at = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate(), +p[0], +p[1], 0, 0);
+    return nd.getTime() >= at;
+  }
+
+  /* ---- 周期任务按周期独立打卡（0.1.28 起）---- */
+  function completionsOf(t) { return t && Array.isArray(t.completions) ? t.completions : []; }
+  function completionOn(t, day) {
+    var cs = completionsOf(t);
+    for (var i = 0; i < cs.length; i++) { if (cs[i] && cs[i].date === day) return cs[i]; }
+    return null;
+  }
+  // 当前周期日 = <= now 的最近命中日；若尚未进入任何周期（生效期在未来），返回首个命中日。
+  function currentPeriodDay(t, now) {
+    var nd = asDate(now) || new Date();
+    for (var i = 0; i < 366; i++) {
+      var d = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate() - i);
+      if (periodicOccursOn(t, d)) return localDateStr(d);
+    }
+    var f = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate() + 1);
+    for (var j = 0; j < 3660; j++) {
+      if (periodicOccursOn(t, f)) return localDateStr(f);
+      f = new Date(f.getFullYear(), f.getMonth(), f.getDate() + 1);
+    }
+    return localDateStr(nd);
+  }
+  // 旧版周期任务单次 done 迁移为一条 completion，并按日期去重升序；幂等。
+  function migratePeriodicCompletions(t) {
+    if (taskTypeOf(t) !== "periodic") { t.completions = []; return; }
+    if (!Array.isArray(t.completions)) t.completions = [];
+    if (t.done && t.completions.length === 0) {
+      var day = dayKeyOf(t.doneAt) || currentPeriodDay(t, new Date());
+      t.completions.push({ date: day, doneAt: t.doneAt || nowISO(), doneNote: t.doneNote || "" });
+    }
+    var byDate = {};
+    t.completions.forEach(function (c) {
+      if (!c || !c.date) return;
+      byDate[c.date] = { date: c.date, doneAt: c.doneAt || (c.date + "T00:00:00"), doneNote: c.doneNote || "" };
+    });
+    t.completions = Object.keys(byDate).sort().map(function (k) { return byDate[k]; });
+    t.done = false; t.doneAt = null; t.doneNote = null;
+  }
+  function setPeriodicCompletion(t, day, note) {
+    var list = completionsOf(t).filter(function (c) { return c.date !== day; });
+    list.push({ date: day, doneAt: nowISO(), doneNote: (note || "").trim() });
+    list.sort(function (a, b) { return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0); });
+    t.completions = list;
+    t.done = false; t.doneAt = null; t.doneNote = null;
+    saveAll();
+    render();
+  }
+
   function taskStatus(t, now) {
-    if (t.done) return "done";
+    if (taskTypeOf(t) !== "periodic" && t.done) return "done";
+    var nd = asDate(now);
+    if (!nd) return "notstarted";
+    if (taskTypeOf(t) === "periodic") {
+      if (t.enabled === false) return "notstarted";
+      var day = currentPeriodDay(t, nd);
+      if (completionOn(t, day)) return "done";
+      if (day === localDateStr(nd) && taskTriggerAt(t, nd)) return "doing";
+      return "notstarted";
+    }
     var due = t.dueAt ? new Date(t.dueAt) : null;
     var start = t.startAt ? new Date(t.startAt) : null;
-    if (due && !isNaN(due.getTime()) && now > due.getTime()) return "overdue";
-    if (start && !isNaN(start.getTime()) && now < start.getTime()) return "notstarted";
+    if (due && !isNaN(due.getTime()) && nd.getTime() > due.getTime()) return "overdue";
+    if (start && !isNaN(start.getTime()) && nd.getTime() < start.getTime()) return "notstarted";
     return "doing";
+  }
+  // 日历按具体周期日判定状态（与列表/看板的「当前周期」视角区分）
+  function taskStatusOnDay(t, day, now) {
+    if (taskTypeOf(t) !== "periodic") return taskStatus(t, now);
+    if (t.enabled === false) return "notstarted";
+    if (completionOn(t, day)) return "done";
+    if (day === dayKeyOf(nowISO()) && taskTriggerAt(t, now)) return "doing";
+    return "notstarted";
   }
   function progressOf(t) {
     var subs = t.subtasks || [];
@@ -201,17 +364,19 @@
   }
   function render() {
     applyTheme();
-    if (state.ui.view === "record") {
-      renderTagPanel();
-      renderRecords();
-    } else {
-      renderSidebar();
-      if (state.ui.view === "calendar") renderTagPanel();   // 日历也含记录，需渲染标签面板（可见 + 可筛选）
-      if (state.ui.view === "list") renderList();
-      else if (state.ui.view === "calendar") renderCalendar();
-      else renderBoard();
-    }
-    renderStoreText();
+    try {
+      if (state.ui.view === "record") {
+        renderTagPanel();
+        renderRecords();
+      } else {
+        renderSidebar();
+        if (state.ui.view === "calendar") renderTagPanel();   // 日历也含记录，需渲染标签面板（可见 + 可筛选）
+        if (state.ui.view === "list") renderList();
+        else if (state.ui.view === "calendar") renderCalendar();
+        else renderBoard();
+      }
+      renderStoreText();
+    } catch (err) { reportErr("渲染 " + state.ui.view, err); }
   }
 
   function renderStoreText() {
@@ -356,7 +521,7 @@
       if (gset && !gset[t.groupId]) return false;
       if (state.ui.priority !== "all" && t.priority !== state.ui.priority) return false;
       if (q) {
-        var hay = (t.title + " " + (t.description || "")).toLowerCase();
+        var hay = (t.title + " " + (t.description || "") + " " + periodicSummary(t)).toLowerCase();
         if (hay.indexOf(q) < 0) return false;
       }
       return true;
@@ -440,12 +605,31 @@
     var prog = progressOf(t);
     var open = !!state.ui.openTasks[t.id];
 
-    var meta = h("div", { class: "task-meta" }, [
+    var isP = taskTypeOf(t) === "periodic";
+    var warn = isP ? validatePeriodicTask(t) : null;
+    // 标题与状态/优先级/类型徽标同行，日期与周期信息单独一行纯文本（v0.1.30 前的轻量排版）
+    var badgeKids = [
       h("span", { class: "badge st st-" + st }, STATUS_LABEL[st]),
       h("span", { class: "badge pr pr-" + pr }, PRIORITY_LABEL[pr]),
-      (t.startAt ? h("span", { class: "task-date" }, "起 " + fmtDateTime(t.startAt)) : null),
-      (t.dueAt ? h("span", { class: "task-date" }, "止 " + fmtDateTime(t.dueAt)) : null)
-    ]);
+      h("span", { class: "badge tt" + (isP ? " periodic" : "") }, isP ? "周期任务" : "定时任务")
+    ];
+    if (isP && t.enabled === false) badgeKids.push(h("span", { class: "badge off", title: "此周期任务已停用" }, "已停用"));
+    if (warn) badgeKids.push(h("span", { class: "badge warn", title: warn }, "周期异常"));
+    var headKids = [h("span", { class: "task-title", title: t.title || "" }, t.title)];
+    if (groupName) headKids.push(h("span", { class: "task-group-tag", title: "所属分组：" + groupName }, groupName));
+    headKids.push(h("span", { class: "task-badges" }, badgeKids));
+    var head = h("div", { class: "task-head" }, headKids);
+
+    var metaKids = [];
+    if (isP) {
+      metaKids.push(h("span", { class: "task-period", title: periodicSummary(t) }, periodicSummary(t)));
+      metaKids.push(h("span", { class: "task-date" }, "已完成 " + completionsOf(t).length + " 次"));
+      if (t.effectStart || t.effectEnd) metaKids.push(h("span", { class: "task-date" }, "生效 " + (t.effectStart || "不限") + " ~ " + (t.effectEnd || "不限")));
+    } else {
+      if (t.startAt) metaKids.push(h("span", { class: "task-date" }, "起 " + fmtDateTime(t.startAt)));
+      if (t.dueAt) metaKids.push(h("span", { class: "task-date" }, "止 " + fmtDateTime(t.dueAt)));
+    }
+    var meta = metaKids.length ? h("div", { class: "task-meta" }, metaKids) : null;
 
     var progress = null;
     if (prog.total > 0) {
@@ -459,7 +643,7 @@
     }
 
     var actions = h("div", { class: "task-actions" }, [
-      h("button", { type: "button", dataset: { act: "toggle", tid: t.id } }, t.done ? "↩ 标记未完成" : "✓ 完成"),
+      h("button", { type: "button", dataset: { act: "toggle", tid: t.id } }, st === "done" ? "↩ 标记未完成" : "✓ 完成"),
       h("button", { type: "button", dataset: { act: "edit", tid: t.id } }, "编辑"),
       h("button", { type: "button", dataset: { act: "del", tid: t.id } }, "删除")
     ]);
@@ -478,7 +662,20 @@
       });
       detail.appendChild(sl);
     }
-    if (t.doneNote) {
+    if (isP) {
+      var cs = completionsOf(t);
+      if (cs.length > 0) {
+        var hist = h("div", { class: "task-donenote" });
+        hist.appendChild(h("div", { class: "dn-label" }, "完成记录（" + cs.length + " 次）："));
+        cs.slice(-8).reverse().forEach(function (c) {
+          hist.appendChild(h("div", { class: "dn-row" }, [
+            h("span", { class: "dn-date" }, c.date),
+            h("span", { class: "dn-text" }, c.doneNote || "（无备注）")
+          ]));
+        });
+        detail.appendChild(hist);
+      }
+    } else if (t.doneNote) {
       detail.appendChild(h("div", { class: "task-donenote" }, [
         h("span", { class: "dn-label" }, "完成备注："),
         h("span", { class: "dn-text" }, t.doneNote)
@@ -486,21 +683,19 @@
     }
 
     var hasDesc = !!(t.description && t.description.trim());
-    var expandable = hasDesc || prog.total > 0;
+    var expandable = hasDesc || prog.total > 0 || (isP && completionsOf(t).length > 0);
     var rowProps = { class: "task-row1" + (expandable ? " expandable" : "") + (open ? " expanded" : "") };
     if (expandable) rowProps.dataset = { toggle: t.id };
     var rowKids = [];
     if (expandable) rowKids.push(h("span", { class: "task-chevron" }, "▸"));
-    rowKids.push(h("input", { class: "task-check", type: "checkbox", checked: !!t.done, dataset: { check: t.id } }));
+    rowKids.push(h("input", { class: "task-check", type: "checkbox", checked: st === "done", dataset: { check: t.id } }));
     rowKids.push(h("div", { class: "task-main" }, [
-      h("div", { class: "task-title" }, t.title),
+      head,
       meta,
       progress
     ]));
-    var cardKids = [];
-    if (groupName) cardKids.push(h("div", { class: "task-group-tag" }, groupName));
-    cardKids.push(h("div", rowProps, rowKids), actions, detail);
-    var card = h("div", { class: "task-card" + (t.done ? " done" : ""), dataset: { tid: t.id } }, cardKids);
+    var cardKids = [h("div", rowProps, rowKids), actions, detail];
+    var card = h("div", { class: "task-card" + (st === "done" ? " done" : "") + (isP && t.enabled === false ? " task-disabled" : ""), dataset: { tid: t.id } }, cardKids);
     return card;
   }
 
@@ -531,6 +726,7 @@
       var cellChildren = [h("div", { class: "cal-daynum" }, String(d.getDate()))];
       var all = baseFiltered();
       var dayTasks = all.filter(function (t) {
+        if (taskTypeOf(t) === "periodic") return periodicOccursOn(t, key);
         var k = dayKeyOf(t.dueAt) || dayKeyOf(t.startAt) || dayKeyOf(t.createdAt);
         return k === key;
       });
@@ -551,9 +747,9 @@
       dayRecs.forEach(function (r) { combined.push({ kind: "record", data: r }); });
       combined.slice(0, 3).forEach(function (c) {
         if (c.kind === "task") {
-          var t = c.data; var st = taskStatus(t, d.getTime());
+          var t = c.data; var st = taskStatusOnDay(t, key, Date.now());
           chipsWrap.appendChild(h("button", {
-            class: "cal-chip s-" + st, type: "button", dataset: { open: t.id }, title: t.title
+            class: "cal-chip s-" + st, type: "button", dataset: { open: t.id, periodday: key }, title: t.title
           }, [h("span", { class: "dot", style: "background:var(--st-" + st + ")" }), (t.title || "（无标题）")]));
         } else {
           var r = c.data;
@@ -599,12 +795,15 @@
       if (tasks.length > 0) {
         body.appendChild(h("div", { class: "day-modal-sec-title" }, "任务"));
         tasks.forEach(function (t) {
-          var st = taskStatus(t, now);
+          var st = taskStatusOnDay(t, key, now);
+          var comp = taskTypeOf(t) === "periodic" ? completionOn(t, key) : null;
           body.appendChild(h("button", {
-            class: "day-modal-row" + (t.done ? " done" : ""), type: "button", dataset: { open: t.id }
+            class: "day-modal-row" + (st === "done" ? " done" : ""), type: "button", dataset: { open: t.id, periodday: key }
           }, [
             h("span", { class: "dot", style: "background:var(--st-" + st + ")" }),
             h("span", { class: "dm-title" }, t.title || "（无标题）"),
+            (comp && comp.doneNote ? h("span", { class: "dm-note" }, "备注：" + comp.doneNote) : null),
+            h("span", { class: "badge tt" + (taskTypeOf(t) === "periodic" ? " periodic" : "") }, taskTypeOf(t) === "periodic" ? "周期" : "定时"),
             h("span", { class: "badge st st-" + st }, STATUS_LABEL[st])
           ]));
         });
@@ -635,7 +834,10 @@
       var recRow = ev.target.closest ? ev.target.closest("[data-openrec]") : null;
       if (recRow && recRow.dataset && recRow.dataset.openrec) { removeBox(box); openRecordModal(recRow.dataset.openrec); return; }
       var row = ev.target.closest ? ev.target.closest("[data-open]") : null;
-      if (row && row.dataset && row.dataset.open) { removeBox(box); openTaskModal(row.dataset.open); }
+      if (row && row.dataset && row.dataset.open) {
+        removeBox(box);
+        openTaskModal(row.dataset.open, row.dataset.periodday ? { periodDay: row.dataset.periodday } : null);
+      }
     });
   }
 
@@ -706,13 +908,37 @@
     var pr = t.priority || "medium";
     var prog = progressOf(t);
     var openSubs = !!state.ui.boardOpen[t.id];
+    var isP = taskTypeOf(t) === "periodic";
+    var st = taskStatus(t, now);
+    // 仅展示层提示：不改变任何任务状态或触发判断
+    var warn = isP ? validatePeriodicTask(t) : null;
+    var topKids = [
+      h("span", { class: "bc-pri", style: "color:var(--pr-" + pr + ")" }, PRIORITY_LABEL[pr]),
+      h("span", { class: "badge tt" + (isP ? " periodic" : "") }, isP ? "周期" : "定时")
+    ];
+    if (isP && t.enabled === false) topKids.push(h("span", { class: "badge off", title: "此周期任务已停用" }, "停用"));
+    if (warn) topKids.push(h("span", { class: "badge warn", title: warn }, "周期异常"));
+
+    var schedText = "", schedFull = "", schedCount = "";
+    if (isP) {
+      schedText = periodicSummary(t);
+      schedCount = "已完成 " + completionsOf(t).length + " 次";
+      schedFull = schedText + " · " + schedCount
+        + (t.effectStart || t.effectEnd ? " · 生效 " + (t.effectStart || "不限") + " ~ " + (t.effectEnd || "不限") : "")
+        + (warn ? " · " + warn : "");
+    } else if (t.dueAt) {
+      schedText = "止 " + fmtDate(t.dueAt);
+      schedFull = schedText;
+    }
     var kids = [
-      h("div", { class: "bc-top" }, [
-        h("span", { class: "bc-pri", style: "color:var(--pr-" + pr + ")" }, PRIORITY_LABEL[pr]),
-        (t.dueAt ? h("span", { class: "bc-due" }, "止 " + fmtDate(t.dueAt)) : null)
-      ]),
-      h("div", { class: "bc-title", dataset: { open: t.id } }, t.title),
-      (t.description ? h("div", { class: "bc-desc" }, t.description) : null)
+      h("div", { class: "bc-top" }, topKids),
+      h("div", { class: "bc-title", dataset: { open: t.id }, title: t.title || "" }, t.title || "（无标题）"),
+      (schedText ? h("div", { class: "bc-schedule" }, [
+        h("span", { class: "bc-sched-icon", html: isP ? "⟳" : "◷" }),
+        h("span", { class: "bc-sched-text", title: schedFull }, schedText),
+        (schedCount ? h("span", { class: "bc-sched-count", title: schedCount }, schedCount) : null)
+      ]) : null),
+      (t.description ? h("div", { class: "bc-desc", title: t.description }, t.description) : null)
     ];
     if (prog.total > 0) {
       kids.push(h("div", { class: "bc-progress" }, [
@@ -725,21 +951,23 @@
         kids.push(h("div", { class: "bc-subs" }, (t.subtasks || []).map(function (s) {
           return h("label", { class: "bc-sub" + (s.done ? " done" : "") }, [
             h("input", { class: "st-check", type: "checkbox", checked: !!s.done, dataset: { stid: t.id, sub: s.id } }),
-            h("span", { class: "st-title" }, s.title),
+            h("span", { class: "st-title", title: s.title || "" }, s.title),
             (s.isMilestone ? h("span", { class: "ms-tag" }, "★ 里程碑") : null)
           ]);
         })));
       }
     }
       kids.push(h("div", { class: "bc-actions" }, [
-        h("button", { type: "button", dataset: { act: "toggle", tid: t.id } }, t.done ? "↩ 重开" : "✓ 完成"),
+        h("button", { type: "button", dataset: { act: "toggle", tid: t.id } }, st === "done" ? "↩ 重开" : "✓ 完成"),
         h("button", { type: "button", dataset: { act: "edit", tid: t.id } }, "编辑"),
         h("button", { type: "button", dataset: { act: "del", tid: t.id } }, "删除")
       ]));
-    if (t.done && t.doneNote) {
-      kids.push(h("div", { class: "bc-donenote" }, "备注：" + t.doneNote));
+    var curComp = isP ? completionOn(t, currentPeriodDay(t, now)) : null;
+    var noteText = isP ? (curComp && curComp.doneNote) : (st === "done" ? t.doneNote : "");
+    if (noteText) {
+      kids.push(h("div", { class: "bc-donenote", title: noteText }, "备注：" + noteText));
     }
-    return h("div", { class: "board-card" + (t.done ? " done" : "") }, kids);
+    return h("div", { class: "board-card" + (st === "done" ? " done" : "") + (isP && t.enabled === false ? " task-disabled" : "") }, kids);
   }
 
   /* ============ 空状态 ============ */
@@ -937,6 +1165,63 @@
     addOptions(rootGroups(), 0);
   }
 
+  function syncTaskTypeFields() {
+    var tt = $("f-task-type");
+    var isP = !!(tt && tt.value === "periodic");
+    var sp = $("schedule-fields"), pf = $("periodic-fields"), hint = $("type-hint");
+    if (sp) sp.hidden = isP;
+    if (pf) pf.hidden = !isP;
+    if (hint) hint.textContent = (isP ? "按设定频率重复触发，可限定生效日期与启用状态" : "按设定的开始 / 截止时间范围触发")
+      + (tt && tt.disabled ? " · 创建后不可更改任务类型" : "");
+    if (!isP) return;
+    var rep = $("f-repeat");
+    var rv = rep ? rep.value : "daily";
+    var wf = $("f-weekly-field"), mf = $("f-monthly-field"), yf = $("f-yearly-field");
+    if (wf) wf.hidden = rv !== "weekly";
+    if (mf) mf.hidden = rv !== "monthly";
+    if (yf) yf.hidden = rv !== "yearly";
+  }
+
+  function renderCompletionHistory(t, focusDay) {
+    var wrap = $("completion-history-wrap"); if (!wrap) return;
+    wrap.innerHTML = "";
+    var field = $("f-donenote") ? $("f-donenote").parentNode : null;
+    var isP = !!(t && taskTypeOf(t) === "periodic");
+    if (field && field.classList && field.classList.contains("field")) field.hidden = isP;
+    if (!isP) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    var cs = completionsOf(t);
+    var day = focusDay || currentPeriodDay(t, new Date());
+    var doneNow = !!completionOn(t, day);
+    var sorted = cs.slice().sort(function (a, b) {
+      var ka = (a.doneAt || a.date || "") + "|" + (a.date || ""), kb = (b.doneAt || b.date || "") + "|" + (b.date || "");
+      return kb < ka ? -1 : (kb > ka ? 1 : 0);
+    });
+    var box = h("div", { class: "completion-history" }, [
+      h("div", { class: "field-label-row" }, [
+        h("span", { class: "field-label" }, "完成记录（" + cs.length + " 次）"),
+        h("button", { type: "button", class: "ghost sm", onClick: function () {
+          closeModal();
+          toggleTaskDone(t.id, focusDay);
+        } }, doneNow ? "↩ 撤销 " + day + " 打卡" : "✓ 打卡 " + day)
+      ]),
+      h("div", { class: "completion-list" }, cs.length === 0
+        ? [h("div", { class: "completion-empty" }, "尚无完成记录，每个周期可独立打卡并填写备注")]
+        : sorted.slice(0, 50).map(function (c) {
+          var timeStr = fmtDateTime(c.doneAt) || c.date || "";
+          var showPeriod = c.date && dayKeyOf(c.doneAt) !== c.date;
+          var rowKids = [
+            h("span", { class: "completion-time", title: "完成时间：" + timeStr }, timeStr)
+          ];
+          if (showPeriod) rowKids.push(h("span", { class: "completion-period", title: "归属周期日" }, "周期 " + c.date));
+          rowKids.push(h("span", { class: "completion-note" + (c.doneNote ? "" : " muted"), title: c.doneNote || "" }, c.doneNote || "（无备注）"));
+          return h("div", { class: "completion-row" }, rowKids);
+        }))
+    ]);
+    wrap.appendChild(box);
+    if (sorted.length > 50) wrap.appendChild(h("div", { class: "completion-more" }, "仅展示最近 50 条，共 " + sorted.length + " 条"));
+  }
+
   function openTaskModal(id, prefill) {
     editingId = id || null;
     var t = id ? findTask(id) : null;
@@ -946,12 +1231,30 @@
     setVal("f-desc", t ? t.description : "");
     setVal("f-priority", t ? (t.priority || "medium") : "medium");
     fillGroupSelect(t ? t.groupId : (state.ui.group || (state.groups[0] && state.groups[0].id) || ""));
-    var stLocal = t && t.startAt ? toLocalInput(t.startAt) : "";
-    var duLocal = t && t.dueAt ? toLocalInput(t.dueAt) : "";
+    var isP = !!(t && taskTypeOf(t) === "periodic");
+    setVal("f-task-type", isP ? "periodic" : "schedule");
+    var ttEl = $("f-task-type");
+    if (ttEl) { ttEl.disabled = !!t; ttEl.title = t ? "任务类型在创建时确定，之后不可更改" : ""; }
+    var stLocal = t && !isP && t.startAt ? toLocalInput(t.startAt) : "";
+    var duLocal = t && !isP && t.dueAt ? toLocalInput(t.dueAt) : "";
     setVal("f-start", stLocal ? stLocal.slice(0, 10) : "");
     setVal("f-start-time", stLocal ? stLocal.slice(11) : "00:00");
     setVal("f-due", duLocal ? duLocal.slice(0, 10) : "");
     setVal("f-due-time", duLocal ? duLocal.slice(11) : "00:00");
+    // 周期字段回填（新建默认每日 / 00:00 / 启用）
+    setVal("f-repeat", isP && REPEAT_LABEL[t.repeat] ? t.repeat : "daily");
+    setVal("f-repeat-time", isP ? (t.repeatTime || "00:00") : "00:00");
+    var wds = isP && Array.isArray(t.weekdays) ? t.weekdays : [];
+    Array.prototype.forEach.call(document.querySelectorAll("#f-weekly-field [data-wd]"), function (cb) {
+      cb.checked = wds.indexOf(+cb.getAttribute("data-wd")) >= 0;
+    });
+    setVal("f-month-day", isP && t.monthDay >= 1 ? t.monthDay : 1);
+    setVal("f-year-month", isP && t.yearMonth >= 1 ? t.yearMonth : 1);
+    setVal("f-year-day", isP && t.yearDay >= 1 ? t.yearDay : 1);
+    setVal("f-effect-start", isP ? (t.effectStart || "") : "");
+    setVal("f-effect-end", isP ? (t.effectEnd || "") : "");
+    var en = $("f-enabled"); if (en) en.checked = !isP || t.enabled !== false;
+    syncTaskTypeFields();
     setVal("f-donenote", t ? (t.doneNote || "") : "");
     if (prefill && prefill.due) {
       var pdLocal = toLocalInput(prefill.due);
@@ -963,6 +1266,7 @@
     // 必须在弹框可见后再渲染子任务编辑器：弹框隐藏时 textarea 无布局，autoGrow 测到的 scrollHeight 为 0，
     // 会导致长内容被压成一行裁掉；显示后再渲染即可正确自适应高度。
     renderSubtaskEdits();
+    renderCompletionHistory(t, prefill && prefill.periodDay);
     setTimeout(function () { var e = $("f-title"); if (e) e.focus(); }, 30);
   }
 
@@ -1013,26 +1317,61 @@
       return { id: s.id || uid("s"), title: s.title.trim(), done: !!s.done, doneAt: s.doneAt || null, isMilestone: !!s.isMilestone, order: i };
     });
     var groupId = val("f-group") || (state.groups[0] && state.groups[0].id) || "";
-    var startD = val("f-start"), dueD = val("f-due");
-    var startV = startD ? (startD + "T" + (val("f-start-time") || "00:00")) : "";
-    var dueV = dueD ? (dueD + "T" + (val("f-due-time") || "00:00")) : "";
+    var editing = editingId ? findTask(editingId) : null;
+    if (editingId && !editing) { toast("任务不存在，请刷新后重试"); return; }
+    // 任务类型在新建时确定，编辑时不可再改（即使 DOM 中被强行改写，也以已有类型为准）
+    var taskType = editing ? taskTypeOf(editing) : (val("f-task-type") === "periodic" ? "periodic" : "schedule");
+    var typeFields;
+    if (taskType === "periodic") {
+      var rep = val("f-repeat");
+      var wds = [];
+      if (rep === "weekly") {
+        Array.prototype.forEach.call(document.querySelectorAll("#f-weekly-field [data-wd]"), function (cb) {
+          if (cb.checked) wds.push(+cb.getAttribute("data-wd"));
+        });
+        wds = wds.filter(function (w, i) { return w >= 0 && w <= 6 && wds.indexOf(w) === i; })
+                 .sort(function (a, b) { return a - b; });
+      }
+      var en = $("f-enabled");
+      // 仅保留当前重复频率所需参数，避免切换频率后旧参数残留在前端状态里
+      typeFields = {
+        taskType: "periodic", startAt: null, dueAt: null,
+        repeat: rep, repeatTime: val("f-repeat-time"), weekdays: wds,
+        monthDay: rep === "monthly" ? (parseInt(val("f-month-day"), 10) || 0) : 0,
+        yearMonth: rep === "yearly" ? (parseInt(val("f-year-month"), 10) || 0) : 0,
+        yearDay: rep === "yearly" ? (parseInt(val("f-year-day"), 10) || 0) : 0,
+        effectStart: val("f-effect-start"), effectEnd: val("f-effect-end"),
+        enabled: !!(en && en.checked)
+      };
+      var err = validatePeriodicTask(typeFields);
+      if (err) { toast(err); return; }
+    } else {
+      var startD = val("f-start"), dueD = val("f-due");
+      typeFields = {
+        taskType: "schedule",
+        startAt: startD ? (startD + "T" + (val("f-start-time") || "00:00")) : null,
+        dueAt: dueD ? (dueD + "T" + (val("f-due-time") || "00:00")) : null,
+        repeat: "", repeatTime: "", weekdays: [], monthDay: 0, yearMonth: 0, yearDay: 0,
+        effectStart: "", effectEnd: "", enabled: true
+      };
+    }
     var now = nowISO();
     if (!groupId) { toast("请先创建一个分组"); return; }
 
-    if (editingId) {
-      var t = findTask(editingId);
-      if (t) {
-        t.title = title; t.description = val("f-desc").trim(); t.priority = val("f-priority") || "medium";
-        t.groupId = groupId; t.startAt = startV ? startV : null; t.dueAt = dueV ? dueV : null;
-        t.doneNote = val("f-donenote").trim() || null;
-        t.subtasks = subs; t.updatedAt = now;
-      }
+    if (editing) {
+      editing.title = title; editing.description = val("f-desc").trim(); editing.priority = val("f-priority") || "medium";
+      editing.groupId = groupId;
+      Object.assign(editing, typeFields);
+      if (taskType === "periodic") migratePeriodicCompletions(editing);
+      else editing.completions = [];
+      editing.doneNote = taskType === "periodic" ? null : (val("f-donenote").trim() || null);
+      editing.subtasks = subs; editing.updatedAt = now;
     } else {
-      state.tasks.push({
+      state.tasks.push(Object.assign({
         id: uid("t"), groupId: groupId, title: title, description: val("f-desc").trim(),
-        priority: val("f-priority") || "medium", startAt: startV ? startV : null, dueAt: dueV ? dueV : null,
-        done: false, doneAt: null, createdAt: now, updatedAt: now, subtasks: subs
-      });
+        priority: val("f-priority") || "medium",
+        done: false, doneAt: null, createdAt: now, updatedAt: now, subtasks: subs, completions: []
+      }, typeFields));
     }
     closeModal();
     saveAll();
@@ -1048,39 +1387,54 @@
     });
   }
 
-  function toggleTaskDone(id) {
+  function toggleTaskDone(id, periodDay) {
     var t = findTask(id); if (!t) return;
+    if (taskTypeOf(t) === "periodic") {
+      var day = periodDay || currentPeriodDay(t, new Date());
+      if (completionOn(t, day)) {
+        t.completions = completionsOf(t).filter(function (c) { return c.date !== day; });
+        saveAll();
+        render();
+        return;
+      }
+      openDoneNoteModal(id, day);   // 周期任务按周期打卡，每次可写独立备注
+      return;
+    }
     if (!t.done) { openDoneNoteModal(id); return; }   // 完成时弹出可选备注（有些任务看似完成还有后续）
-    t.done = false; t.doneAt = null;
+    t.done = false; t.doneAt = null; t.doneNote = null;
     saveAll();
     render();
   }
 
-  function openDoneNoteModal(id) {
+  function openDoneNoteModal(id, periodDay) {
     var t = findTask(id); if (!t) return;
     var ta = h("textarea", { class: "textarea", rows: "3", maxlength: "2000", placeholder: "例如：已交付，但还需补充上线文档 / 跟进客户反馈…" });
-    ta.value = t.doneNote || "";
+    ta.value = periodDay ? "" : (t.doneNote || "");
     var box = overlayBox([
       h("div", { class: "modal-card", style: "width:min(460px,92vw)" }, [
         h("div", { class: "modal-head" }, [
-          h("h2", null, "完成任务备注（可选）"),
+          h("h2", null, periodDay ? "周期任务打卡备注（可选）" : "完成任务备注（可选）"),
           h("button", { class: "icon-btn", type: "button", dataset: { close: "1" } }, "✕")
         ]),
         h("div", { class: "modal-body" }, [
-          h("div", { class: "rec-for" }, "任务：" + (t.title || "（无标题）")),
+          h("div", { class: "rec-for" }, (periodDay ? "周期日：" + periodDay + " · " : "") + "任务：" + (t.title || "（无标题）")),
           h("label", { class: "field" }, [h("span", { class: "field-label" }, "完成备注"), ta]),
           h("div", { class: "modal-foot" }, [
             h("button", { class: "ghost", type: "button", onClick: function () { removeBox(box); } }, "取消"),
-            h("button", { class: "ghost", type: "button", onClick: function () { finishWithNote(t, ""); removeBox(box); } }, "跳过（直接完成）"),
-            h("button", { class: "primary", type: "button", onClick: function () { finishWithNote(t, ta.value); removeBox(box); } }, "保存备注并完成")
+            h("button", { class: "ghost", type: "button", onClick: function () { finishWithNote(t, "", periodDay); removeBox(box); } }, "跳过（直接完成）"),
+            h("button", { class: "primary", type: "button", onClick: function () { finishWithNote(t, ta.value, periodDay); removeBox(box); } }, "保存备注并完成")
           ])
         ])
       ])
     ]);
   }
 
-  function finishWithNote(t, note) {
+  function finishWithNote(t, note, periodDay) {
     var n = (note || "").trim();
+    if (taskTypeOf(t) === "periodic") {
+      setPeriodicCompletion(t, periodDay || currentPeriodDay(t, new Date()), n);
+      return;
+    }
     t.done = true;
     t.doneAt = nowISO();
     t.doneNote = n || (t.doneNote || null);   // 跳过时保留已有备注
@@ -1267,7 +1621,34 @@
     var ids = {};
     state.groups.forEach(function (g) { ids[g.id] = true; });
     var fallback = state.groups[0].id;
-    state.tasks.forEach(function (t) { if (!ids[t.groupId]) t.groupId = fallback; });
+    state.tasks.forEach(function (t) {
+      if (!ids[t.groupId]) t.groupId = fallback;
+      t.taskType = taskTypeOf(t);
+      if (t.enabled === undefined || t.enabled === null) t.enabled = true;
+      migratePeriodicCompletions(t);
+      if (t.taskType === "periodic") {
+        t.repeat = REPEAT_LABEL[t.repeat] ? t.repeat : "daily";
+        t.repeatTime = parseRepeatTime(t.repeatTime) || "00:00";
+        // 与后端 normalizePeriodicFields 对齐：只保留当前重复频率所需参数，避免切换频率后残留脏字段
+        if (t.repeat === "weekly") {
+          if (!Array.isArray(t.weekdays)) t.weekdays = [];
+          t.weekdays = t.weekdays.filter(function (w, i) { return w >= 0 && w <= 6 && t.weekdays.indexOf(w) === i; })
+                               .sort(function (a, b) { return a - b; });
+          t.monthDay = 0; t.yearMonth = 0; t.yearDay = 0;
+        } else if (t.repeat === "monthly") {
+          if (!(t.monthDay >= 1 && t.monthDay <= 31)) t.monthDay = 1;
+          t.weekdays = []; t.yearMonth = 0; t.yearDay = 0;
+        } else if (t.repeat === "yearly") {
+          if (!(t.yearMonth >= 1 && t.yearMonth <= 12)) t.yearMonth = 1;
+          if (!isLegalYearDay(t.yearMonth, t.yearDay)) t.yearDay = 1;
+          t.weekdays = []; t.monthDay = 0;
+        } else {
+          t.weekdays = []; t.monthDay = 0; t.yearMonth = 0; t.yearDay = 0;
+        }
+        t.effectStart = t.effectStart || "";
+        t.effectEnd = t.effectEnd || "";
+      }
+    });
   }
 
   /* ============ 自定义确认 / 输入弹框（不依赖可能被沙箱禁用的原生 dialog）============ */
@@ -1458,7 +1839,10 @@
       var recChip = ev.target.closest ? ev.target.closest("[data-openrec]") : null;
       if (recChip && recChip.dataset && recChip.dataset.openrec) { openRecordModal(recChip.dataset.openrec); return; }
       var chip = ev.target.closest ? ev.target.closest("[data-open]") : null;
-      if (chip && chip.dataset && chip.dataset.open) { openTaskModal(chip.dataset.open); return; }
+      if (chip && chip.dataset && chip.dataset.open) {
+        openTaskModal(chip.dataset.open, chip.dataset.periodday ? { periodDay: chip.dataset.periodday } : null);
+        return;
+      }
     });
 
     // 记录列表委托
@@ -1480,6 +1864,8 @@
     click("btn-save-task", function () { saveTask(); });
     click("btn-delete-task", function () { if (editingId) deleteTask(editingId); });
     click("btn-add-sub", function () { modalSubs.push({ id: uid("s"), title: "", done: false, isMilestone: false, order: modalSubs.length }); renderSubtaskEdits(); });
+    on("f-task-type", "change", syncTaskTypeFields);
+    on("f-repeat", "change", syncTaskTypeFields);
   }
 
   function switchView(v) {

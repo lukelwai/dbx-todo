@@ -171,20 +171,96 @@
           </div>
 
           <div class="field-row">
+            <label class="field">
+              <span class="field-label">任务类型</span>
+              <select id="f-task-type" class="select">
+                <option value="schedule" selected>定时任务（按设定时间范围）</option>
+                <option value="periodic">周期任务（重复执行）</option>
+              </select>
+            </label>
             <div class="field">
-              <span class="field-label">开始时间</span>
-              <div class="datetime-row">
-                <input id="f-start" class="input" type="date" />
-                <input id="f-start-time" class="input" type="time" value="00:00" />
+              <span class="field-label">说明</span>
+              <div id="type-hint" class="type-hint">按设定的开始 / 截止时间范围触发</div>
+            </div>
+          </div>
+
+          <div id="schedule-fields">
+            <div class="field-row">
+              <div class="field">
+                <span class="field-label">开始时间</span>
+                <div class="datetime-row">
+                  <input id="f-start" class="input" type="date" />
+                  <input id="f-start-time" class="input" type="time" value="00:00" />
+                </div>
+              </div>
+              <div class="field">
+                <span class="field-label">截止时间</span>
+                <div class="datetime-row">
+                  <input id="f-due" class="input" type="date" />
+                  <input id="f-due-time" class="input" type="time" value="00:00" />
+                </div>
               </div>
             </div>
-            <div class="field">
-              <span class="field-label">截止时间</span>
-              <div class="datetime-row">
-                <input id="f-due" class="input" type="date" />
-                <input id="f-due-time" class="input" type="time" value="00:00" />
+          </div>
+
+          <div id="periodic-fields" hidden>
+            <div class="field-row">
+              <label class="field">
+                <span class="field-label">重复频率</span>
+                <select id="f-repeat" class="select">
+                  <option value="daily">每日</option>
+                  <option value="weekly">每周</option>
+                  <option value="monthly">每月</option>
+                  <option value="yearly">每年</option>
+                </select>
+              </label>
+              <div class="field">
+                <span class="field-label">执行时间 <em>*</em></span>
+                <input id="f-repeat-time" class="input" type="time" value="00:00" />
               </div>
             </div>
+
+            <div class="field-row">
+              <div class="field" id="f-weekly-field" hidden>
+                <span class="field-label">星期几（可多选）</span>
+                <div class="weekday-pick">
+                  <label class="wd-chip"><input type="checkbox" data-wd="0" /><span>日</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="1" /><span>一</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="2" /><span>二</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="3" /><span>三</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="4" /><span>四</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="5" /><span>五</span></label>
+                  <label class="wd-chip"><input type="checkbox" data-wd="6" /><span>六</span></label>
+                </div>
+              </div>
+              <label class="field" id="f-monthly-field" hidden>
+                <span class="field-label">每月几号（1–31，超月末自动落月末）</span>
+                <input id="f-month-day" class="input" type="number" min="1" max="31" value="1" />
+              </label>
+              <div class="field" id="f-yearly-field" hidden>
+                <span class="field-label">每年月日（2/29 平年落 2/28）</span>
+                <div class="datetime-row">
+                  <input id="f-year-month" class="input" type="number" min="1" max="12" value="1" />
+                  <input id="f-year-day" class="input" type="number" min="1" max="31" value="1" />
+                </div>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <span class="field-label">生效开始日期（可选）</span>
+                <input id="f-effect-start" class="input" type="date" />
+              </div>
+              <div class="field">
+                <span class="field-label">生效结束日期（可选）</span>
+                <input id="f-effect-end" class="input" type="date" />
+              </div>
+            </div>
+
+            <label class="field check-field">
+              <input id="f-enabled" type="checkbox" checked />
+              <span>启用此周期任务</span>
+            </label>
           </div>
 
           <div class="field">
@@ -199,6 +275,9 @@
             <span class="field-label">完成备注</span>
             <textarea id="f-donenote" class="textarea" rows="2" maxlength="2000" placeholder="完成时补充：还有哪些后续 / 其它内容（可选）"></textarea>
           </div>
+
+          <!-- 周期任务完成记录（编辑页末尾，仅周期任务显示） -->
+          <div id="completion-history-wrap" class="completion-history-wrap" hidden></div>
 
           <div class="modal-foot">
             <button id="btn-delete-task" class="danger" type="button" hidden>删除任务</button>
